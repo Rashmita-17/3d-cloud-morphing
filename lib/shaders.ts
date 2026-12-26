@@ -62,6 +62,7 @@ export const particleVertexShader = /* glsl */ `
 export const particleFragmentShader = /* glsl */ `
   uniform sampler2D uSpriteTex;
   uniform float uGlowStrength;
+  uniform float uGlobalOpacity;
 
   varying vec3 vColor;
   varying float vAlpha;
@@ -74,7 +75,9 @@ export const particleFragmentShader = /* glsl */ `
     float core = smoothstep(0.5, 1.0, tex.a);
     vec3 finalRgb = vColor * (0.94 + core * 0.18 * uGlowStrength);
 
-    gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), clamp(tex.a * vAlpha, 0.0, 1.0));
+    float outAlpha = clamp(tex.a * vAlpha * uGlobalOpacity, 0.0, 1.0);
+    if (outAlpha < 0.02) discard;
+    gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), outAlpha);
   }
 `;
 

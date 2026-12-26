@@ -420,7 +420,6 @@ export default function PointCloudCanvas() {
       const aspect = w / h;
       camera.aspect = aspect;
 
-      // Adapt camera distance so both 16:9 desktop and 9:16 Reel portrait frame the full lily
       const dynamicZ = Math.max(
         CAMERA_Z,
         6.8 / (FOV_SPAN * Math.max(aspect, 0.45))
@@ -438,6 +437,20 @@ export default function PointCloudCanvas() {
       visibleWidth = visibleHeight * aspect;
     };
 
+    // --- Three.js Lighting for Crisp Solid .glb Meshes ---
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.72);
+    const hemiLight = new THREE.HemisphereLight(0xfff4f8, 0x2a2438, 0.65);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.85);
+    keyLight.position.set(4, 7, 6);
+    const rimLight = new THREE.DirectionalLight(0xc8dcff, 0.65);
+    rimLight.position.set(-5, 3, -4);
+    scene.add(ambientLight, hemiLight, keyLight, rimLight);
+
+    // Parent anchor shared 1:1 between solid .glb meshes & particle cloud transforms
+    const solidAnchor = new THREE.Group();
+    solidAnchor.rotation.order = "ZXY";
+    scene.add(solidAnchor);
+
     // --- Procedural Soft Radial Round Glow Disc Sprite Texture ---
     const spriteTexture = createGlowSpriteTexture();
     const normalRotMatrix = new THREE.Matrix3();
@@ -445,7 +458,7 @@ export default function PointCloudCanvas() {
     const tempQuat = new THREE.Quaternion();
     const tempMat4 = new THREE.Matrix4();
 
-    // --- Volumetric 3D-Lit Particle Material (NormalBlending + depthWrite for real solid form & shadows) ---
+    // --- Volumetric 3D-Lit Particle Material (cross-faded smoothly with solid .glb mesh) ---
     const material = new THREE.ShaderMaterial({
       vertexShader: particleVertexShader,
       fragmentShader: particleFragmentShader,
@@ -453,6 +466,7 @@ export default function PointCloudCanvas() {
         uTime: { value: 0 },
         uPixelRatio: { value: getPixelRatio() },
         uGlowStrength: { value: settingsRef.current.glowSize },
+        uGlobalOpacity: { value: 1.0 },
         uEnergy: { value: 0.1 },
         uLightingMix: { value: 1.0 },
         uNormalRot: { value: normalRotMatrix },
@@ -465,10 +479,25 @@ export default function PointCloudCanvas() {
       blending: THREE.NormalBlending,
     });
 
-    // Dynamic physics arrays & per-shape cache (all shapes normalized into [-1, 1])
+    // Dynamic physics arrays & per-shape cache (all shapes fit cleanly inside [-0.85, 0.85])
     let count = settingsRef.current.particleCount;
     const shapeCache = new Map<ShapeId, NormalizedShapeData>();
+    const solidGroupsMounted = new Set<THREE.Group>();
     let currentShapeId: ShapeId = "lily";
+
+    const mountSolidGroup = (shape: NormalizedShapeData) => {
+      if (shape.solidGroup && !solidGroupsMounted.has(shape.solidGroup)) {
+        shape.solidGroup.visible = false;
+        solidAnchor.add(shape.solidGroup);
+        solidGroupsMounted.add(shape.solidGroup);
+      }
+    };
+
+    const hideAllSolidGroups = () => {
+      solidGroupsMounted.forEach((grp) => {
+        grp.visible = false;
+      });
+    };
 
     const getOrBuildShape = (shapeId: ShapeId, n: number): NormalizedShapeData => {
       const cached = shapeCache.get(shapeId);
@@ -480,6 +509,11 @@ export default function PointCloudCanvas() {
 
     let activeShape: NormalizedShapeData = getOrBuildShape(currentShapeId, count);
     let nebula = generateBlueCloud(count);
+
+    // Hybrid cross-fade opacities
+    let solidOpacity = 0.0;
+    let particleOpacity = 1.0;
+    let prevScatterFrame = false;
 
     const syncShapeStaticAttributes = (shape: NormalizedShapeData) => {
       const normAttr = geometry.getAttribute("aNormal") as THREE.BufferAttribute;
@@ -509,10 +543,16 @@ export default function PointCloudCanvas() {
         }
         const custom = await loadOptionalCustomModel(shapeId, n);
         if (!isMounted || !custom || count !== n) return;
+        mountSolidGroup(custom);
         shapeCache.set(shapeId, custom);
         if (currentShapeId === shapeId) {
+          hideAllSolidGroups();
           activeShape = custom;
           syncShapeStaticAttributes(custom);
+          // Fade directly into crisp solid mesh once initial .glb arrives while FORMED
+          if (currentStateRef.current === "lily" && sequencePhaseRef.current === "formed") {
+            solidOpacity = 0.12;
+          }
           setCustomModelNotice(
             `Loaded ${SHAPE_META_MAP[shapeId].modelUrl.split("/").pop()}`
           );
@@ -547,11 +587,33 @@ export default function PointCloudCanvas() {
     let geometry = new THREE.BufferGeometry();
     let points: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>;
 
+    const disposeAllSolidGroups = () => {
+      shapeCache.forEach((shape) => {
+        if (shape.solidMaterials) {
+          for (let i = 0; i < shape.solidMaterials.length; i++) {
+            shape.solidMaterials[i].material.dispose();
+          }
+        }
+        if (shape.extraTextures) {
+          for (let i = 0; i < shape.extraTextures.length; i++) {
+            shape.extraTextures[i].dispose();
+          }
+        }
+        if (shape.solidGroup) {
+          solidAnchor.remove(shape.solidGroup);
+          solidGroupsMounted.delete(shape.solidGroup);
+        }
+      });
+    };
+
     const initBuffers = (newCount: number) => {
       count = newCount;
+      disposeAllSolidGroups();
       shapeCache.clear();
       activeShape = getOrBuildShape(currentShapeId, count);
       nebula = generateBlueCloud(count);
+      solidOpacity = 0.0;
+      particleOpacity = 1.0;
 
       positions = new Float32Array(count * 3);
       velocities = new Float32Array(count * 3);
@@ -612,10 +674,14 @@ export default function PointCloudCanvas() {
     };
 
     selectShapeRef.current = (shapeId: ShapeId) => {
+      hideAllSolidGroups();
       currentShapeId = shapeId;
       activeShape = getOrBuildShape(shapeId, count);
       syncShapeStaticAttributes(activeShape);
+      solidOpacity = 0.0;
+      particleOpacity = 1.0;
       if (activeShape.source === "custom") {
+        mountSolidGroup(activeShape);
         setCustomModelNotice(
           `Active: ${SHAPE_META_MAP[shapeId].modelUrl.split("/").pop()}`
         );
@@ -631,9 +697,12 @@ export default function PointCloudCanvas() {
           const custom = await loadCustomModelFromFile(file, currentShapeId, count);
           if (!isMounted) return;
           if (custom) {
+            hideAllSolidGroups();
+            mountSolidGroup(custom);
             shapeCache.set(currentShapeId, custom);
             activeShape = custom;
             syncShapeStaticAttributes(custom);
+            solidOpacity = 0.12;
             setCustomModelNotice(`Sampled ${file.name}`);
           } else {
             setCustomModelNotice("No mesh geometry found in file.");
@@ -1162,12 +1231,17 @@ export default function PointCloudCanvas() {
       const hasHands = activeHands.length > 0;
       const canTransition = nowMs - lastGestureTransitionAtRef.current >= GESTURE_DEBOUNCE_MS;
       const advanceInternalShape = () => {
+        hideAllSolidGroups();
         const nextIdx = (SHAPE_SEQUENCE.indexOf(currentShapeId) + 1) % SHAPE_SEQUENCE.length;
         const nextShapeId = SHAPE_SEQUENCE[nextIdx];
         currentShapeId = nextShapeId;
         activeShape = getOrBuildShape(nextShapeId, count);
         syncShapeStaticAttributes(activeShape);
-        if (activeShape.source !== "custom") {
+        solidOpacity = 0.0;
+        particleOpacity = 1.0;
+        if (activeShape.source === "custom") {
+          mountSolidGroup(activeShape);
+        } else {
           void tryLoadModel(nextShapeId, count);
         }
 
@@ -1484,11 +1558,128 @@ export default function PointCloudCanvas() {
       cornerSphereMat.opacity = Math.min(1, cubeLineMat.opacity + 0.55);
       cornerGlowMat.opacity = Math.min(0.85, cubeLineMat.opacity + 0.35);
 
+      // Sync solid .glb anchor 1:1 with the wireframe cube & particle transforms
+      solidAnchor.position.set(curC.x, curC.y + bobY, curC.z);
+      solidAnchor.rotation.set(tiltX, -rotY, rotZ, "ZXY");
+      solidAnchor.scale.setScalar(cubeScale * breathScale);
+
       // Sync uNormalRot matrix with exact R_z(rotZ) * R_x(tiltX) * R_y(-rotY) vertex transform
       tempEuler.set(tiltX, -rotY, rotZ, "ZXY");
       tempQuat.setFromEuler(tempEuler);
       tempMat4.makeRotationFromQuaternion(tempQuat);
       normalRotMatrix.setFromMatrix4(tempMat4);
+
+      // --- Hybrid Solid Mesh ↔ Particle Cloud Cross-Fade ---
+      const hasSolidMesh = Boolean(activeShape.solidGroup && activeShape.solidMaterials?.length);
+      const isNowScattering = state === "scatter" || state === "dispersed";
+
+      // On the exact frame scatter begins while solid mesh was visible, snap particles onto the exact
+      // rotated solid silhouette so the explosion bursts straight out of the crisp 3D object!
+      if (isNowScattering && !prevScatterFrame && particleOpacity < 0.25) {
+        const sp = activeShape.positions;
+        const sc = activeShape.colors;
+        for (let i = 0; i < count; i++) {
+          const o = i * 3;
+          const sx = sp[o] * cubeScale * breathScale;
+          const sy = sp[o + 1] * cubeScale * breathScale;
+          const sz = sp[o + 2] * cubeScale * breathScale;
+          const ry1 = sx * cosY - sz * sinY;
+          const rz1 = sx * sinY + sz * cosY;
+          const ry2 = sy * cosX - rz1 * sinX;
+          const rz2 = sy * sinX + rz1 * cosX;
+          positions[o] = curC.x + ry1 * cosZ - ry2 * sinZ;
+          positions[o + 1] = curC.y + ry1 * sinZ + ry2 * cosZ + bobY;
+          positions[o + 2] = curC.z + rz2;
+          colors[o] = sc[o];
+          colors[o + 1] = sc[o + 1];
+          colors[o + 2] = sc[o + 2];
+        }
+      }
+      prevScatterFrame = isNowScattering;
+
+      let targetSolidOpacity = 0.0;
+      let targetParticleOpacity = 1.0;
+      let solidFadeSpeed = 14.0;
+      let particleFadeSpeed = 12.0;
+
+      if (state === "lily" && hasSolidMesh) {
+        if (isReforming) {
+          // Measure real particle convergence on a tiny 80-point stride (~85% settled = fade solid in!)
+          const stride = Math.max(1, Math.floor(count / 80));
+          let distSum = 0;
+          let samples = 0;
+          const sp = activeShape.positions;
+          for (let i = 0; i < count; i += stride) {
+            const o = i * 3;
+            const sx = sp[o] * cubeScale * breathScale;
+            const sy = sp[o + 1] * cubeScale * breathScale;
+            const sz = sp[o + 2] * cubeScale * breathScale;
+            const ry1 = sx * cosY - sz * sinY;
+            const rz1 = sx * sinY + sz * cosY;
+            const ry2 = sy * cosX - rz1 * sinX;
+            const rz2 = sy * sinX + rz1 * cosX;
+            const tx0 = curC.x + ry1 * cosZ - ry2 * sinZ;
+            const ty0 = curC.y + ry1 * sinZ + ry2 * cosZ + bobY;
+            const tz0 = curC.z + rz2;
+            distSum += Math.hypot(tx0 - positions[o], ty0 - positions[o + 1], tz0 - positions[o + 2]);
+            samples++;
+          }
+          const avgDist = samples > 0 ? distSum / samples : 0;
+          const reformElapsed = nowMs - phaseStartedAtRef.current;
+          const isSettled = avgDist < cubeScale * 0.14 || reformElapsed > 820;
+
+          if (isSettled) {
+            targetSolidOpacity = 1.0;
+            targetParticleOpacity = 0.0;
+            solidFadeSpeed = 6.8;
+            particleFadeSpeed = 7.5;
+          } else {
+            targetSolidOpacity = 0.0;
+            targetParticleOpacity = 1.0;
+            solidFadeSpeed = 12.0;
+            particleFadeSpeed = 14.0;
+          }
+        } else {
+          // FORMED: crisp solid .glb mesh at 1.0, particles cleanly hidden at 0.0!
+          targetSolidOpacity = 1.0;
+          targetParticleOpacity = 0.0;
+          solidFadeSpeed = 7.5;
+          particleFadeSpeed = 9.0;
+        }
+      } else if (isNowScattering) {
+        // SCATTERING: rapidly fade solid mesh out over ~0.2s while particles burst in!
+        targetSolidOpacity = 0.0;
+        targetParticleOpacity = 1.0;
+        solidFadeSpeed = 16.0;
+        particleFadeSpeed = 15.0;
+      } else {
+        targetSolidOpacity = 0.0;
+        targetParticleOpacity = 1.0;
+      }
+
+      solidOpacity += (targetSolidOpacity - solidOpacity) * (1 - Math.exp(-solidFadeSpeed * dt));
+      particleOpacity += (targetParticleOpacity - particleOpacity) * (1 - Math.exp(-particleFadeSpeed * dt));
+      if (solidOpacity < 0.01) solidOpacity = 0;
+      if (solidOpacity > 0.992) solidOpacity = 1;
+      if (particleOpacity < 0.01) particleOpacity = 0;
+      if (particleOpacity > 0.992) particleOpacity = 1;
+
+      // Apply opacity & safe depthWrite to active solid .glb materials
+      if (activeShape.solidGroup && activeShape.solidMaterials) {
+        const showSolid = solidOpacity > 0.012;
+        activeShape.solidGroup.visible = showSolid;
+        if (showSolid) {
+          const mats = activeShape.solidMaterials;
+          const dw = solidOpacity > 0.25;
+          for (let i = 0; i < mats.length; i++) {
+            mats[i].material.opacity = mats[i].baseOpacity * solidOpacity;
+            mats[i].material.depthWrite = dw;
+          }
+        }
+      }
+
+      material.uniforms.uGlobalOpacity.value = particleOpacity;
+      points.visible = particleOpacity > 0.012;
 
       // Emit light trailing embers from the vortex (throttled for locked smooth FPS)
       if (state === "scatter" && Math.random() < 0.6) {
@@ -1553,181 +1744,178 @@ export default function PointCloudCanvas() {
       const cosSwirl = Math.cos(scatterSpinAngle);
       const sinSwirl = Math.sin(scatterSpinAngle);
 
-      // --- 4. Ultra-Fast Delta-Time Lerp Physics & Color Morphing (Zero Per-Frame Allocations) ---
-      for (let i = 0; i < count; i++) {
-        const o = i * 3;
-        const ph = phases[i];
-        const kind = kinds[i];
+      // --- 4. Ultra-Fast Delta-Time Lerp Physics (SKIPPED completely when solid .glb is FORMED!) ---
+      if (points.visible) {
+        for (let i = 0; i < count; i++) {
+          const o = i * 3;
+          const ph = phases[i];
+          const kind = kinds[i];
 
-        let px = positions[o];
-        let py = positions[o + 1];
-        let pz = positions[o + 2];
+          let px = positions[o];
+          let py = positions[o + 1];
+          let pz = positions[o + 2];
 
-        let tx = 0;
-        let ty = 0;
-        let tz = 0;
+          let tx = 0;
+          let ty = 0;
+          let tz = 0;
 
-        let tR = shapeCol[o];
-        let tG = shapeCol[o + 1];
-        let tB = shapeCol[o + 2];
-        let tSize = shapeSize[i];
-        let tAlpha = 0.96;
+          let tR = shapeCol[o];
+          let tG = shapeCol[o + 1];
+          let tB = shapeCol[o + 2];
+          let tSize = shapeSize[i];
+          let tAlpha = 0.96;
 
-        if (state === "lily" || state === "scatter") {
-          let sx = shapePos[o] * cubeScale * breathScale;
-          let sy = shapePos[o + 1] * cubeScale * breathScale;
-          let sz = shapePos[o + 2] * cubeScale * breathScale;
+          if (state === "lily" || state === "scatter") {
+            let sx = shapePos[o] * cubeScale * breathScale;
+            let sy = shapePos[o + 1] * cubeScale * breathScale;
+            let sz = shapePos[o + 2] * cubeScale * breathScale;
 
-          if (activeShape.source !== "custom") {
-            if (currentShapeId === "lily" && kind === 0) {
-              sx *= lilyPetalPulse;
-              sz *= lilyPetalPulse;
-            } else if (currentShapeId === "dragon" && (kind === 1 || kind === 2)) {
-              const span = Math.abs(shapePos[o]);
-              sy += dragonWingFlap * span * span * cubeScale * 0.72;
-            } else if (currentShapeId === "butterfly" && (kind === 1 || kind === 2)) {
-              const distX = Math.abs(sx);
-              sy += Math.sin(butterflyFlap) * distX;
-              sx -= Math.sign(sx) * (1 - Math.cos(butterflyFlap)) * distX * 0.55;
-            } else if (currentShapeId === "tree" && kind === 1) {
-              sx += Math.sin(elapsed * 1.4 + sy * 1.6 + ph * 2.0) * 0.036;
+            if (activeShape.source !== "custom") {
+              if (currentShapeId === "lily" && kind === 0) {
+                sx *= lilyPetalPulse;
+                sz *= lilyPetalPulse;
+              } else if (currentShapeId === "dragon" && (kind === 1 || kind === 2)) {
+                const span = Math.abs(shapePos[o]);
+                sy += dragonWingFlap * span * span * cubeScale * 0.72;
+              } else if (currentShapeId === "butterfly" && (kind === 1 || kind === 2)) {
+                const distX = Math.abs(sx);
+                sy += Math.sin(butterflyFlap) * distX;
+                sx -= Math.sign(sx) * (1 - Math.cos(butterflyFlap)) * distX * 0.55;
+              } else if (currentShapeId === "tree" && kind === 1) {
+                sx += Math.sin(elapsed * 1.4 + sy * 1.6 + ph * 2.0) * 0.036;
+              }
             }
-          }
 
-          // Rotate Y -> X tilt -> Z roll, then anchor to Right-Hand cube center
-          const ry1 = sx * cosY - sz * sinY;
-          const rz1 = sx * sinY + sz * cosY;
+            // Rotate Y -> X tilt -> Z roll, then anchor to Right-Hand cube center
+            const ry1 = sx * cosY - sz * sinY;
+            const rz1 = sx * sinY + sz * cosY;
 
-          const rx2 = ry1;
-          const ry2 = sy * cosX - rz1 * sinX;
-          const rz2 = sy * sinX + rz1 * cosX;
+            const rx2 = ry1;
+            const ry2 = sy * cosX - rz1 * sinX;
+            const rz2 = sy * sinX + rz1 * cosX;
 
-          tx = curC.x + rx2 * cosZ - ry2 * sinZ;
-          ty = curC.y + rx2 * sinZ + ry2 * cosZ + bobY;
-          tz = curC.z + rz2;
+            tx = curC.x + rx2 * cosZ - ry2 * sinZ;
+            ty = curC.y + rx2 * sinZ + ry2 * cosZ + bobY;
+            tz = curC.z + rz2;
 
-          if (state === "scatter") {
-            // Fast cohesive 3D vortex orbit (zero heavy per-particle curl trig!)
-            const burst = (0.42 + 0.62 * ph) * cubeScale * 0.85;
-            const ox = sDirs[o] * burst;
-            const oy = sDirs[o + 1] * burst;
-            const oz = sDirs[o + 2] * burst;
+            if (state === "scatter") {
+              // Fast cohesive 3D vortex orbit inside & slightly outside cube
+              const burst = (0.42 + 0.62 * ph) * cubeScale * 0.85;
+              const ox = sDirs[o] * burst;
+              const oy = sDirs[o + 1] * burst;
+              const oz = sDirs[o + 2] * burst;
 
-            // Rotate target smoothly around cube Y-axis for swirling fluid vortex motion
-            const vxRot = ox * cosSwirl - oz * sinSwirl;
-            const vzRot = ox * sinSwirl + oz * cosSwirl;
-            tx = curC.x + vxRot + (oy * 0.25 * sinSwirl);
-            ty = curC.y + oy + (vxRot * 0.18 * cosSwirl);
-            tz = curC.z + vzRot;
+              const vxRot = ox * cosSwirl - oz * sinSwirl;
+              const vzRot = ox * sinSwirl + oz * cosSwirl;
+              tx = curC.x + vxRot + oy * 0.25 * sinSwirl;
+              ty = curC.y + oy + vxRot * 0.18 * cosSwirl;
+              tz = curC.z + vzRot;
 
-            // Keep inside wireframe cube boundary
-            if (Math.abs(tx - curC.x) > boundLimit) tx = curC.x + Math.sign(tx - curC.x) * boundLimit;
-            if (Math.abs(ty - curC.y) > boundLimit) ty = curC.y + Math.sign(ty - curC.y) * boundLimit;
-            if (Math.abs(tz - curC.z) > boundLimit) tz = curC.z + Math.sign(tz - curC.z) * boundLimit;
+              if (Math.abs(tx - curC.x) > boundLimit) tx = curC.x + Math.sign(tx - curC.x) * boundLimit;
+              if (Math.abs(ty - curC.y) > boundLimit) ty = curC.y + Math.sign(ty - curC.y) * boundLimit;
+              if (Math.abs(tz - curC.z) > boundLimit) tz = curC.z + Math.sign(tz - curC.z) * boundLimit;
 
-            const palMix = ph;
-            tR = sc1[0] * (1 - palMix) + sc2[0] * palMix;
-            tG = sc1[1] * (1 - palMix) + sc2[1] * palMix;
-            tB = sc1[2] * (1 - palMix) + sc2[2] * palMix;
-            tSize = shapeSize[i] * 1.15;
-            tAlpha = 0.94;
+              const palMix = ph;
+              tR = sc1[0] * (1 - palMix) + sc2[0] * palMix;
+              tG = sc1[1] * (1 - palMix) + sc2[1] * palMix;
+              tB = sc1[2] * (1 - palMix) + sc2[2] * palMix;
+              tSize = shapeSize[i] * 1.15;
+              tAlpha = 0.94;
 
-            // Smooth delta-time lerp into swirling vortex
-            px += (tx - px) * scatterLerp;
-            py += (ty - py) * scatterLerp;
-            pz += (tz - pz) * scatterLerp;
+              px += (tx - px) * scatterLerp;
+              py += (ty - py) * scatterLerp;
+              pz += (tz - pz) * scatterLerp;
+            } else {
+              // Dynamic fast spiral stream snap on REFORMING (speed=6.5) / smooth FORMED (speed=4.0)
+              let dx = tx - px;
+              let dy = ty - py;
+              let dz = tz - pz;
+
+              if (isReforming) {
+                const swirlAmt = Math.min(Math.abs(dx) + Math.abs(dz), 2.2) * 0.32 * posLerp;
+                px += -dz * swirlAmt;
+                pz += dx * swirlAmt;
+                dx = tx - px;
+                dz = tz - pz;
+              }
+
+              px += dx * posLerp;
+              py += dy * posLerp;
+              pz += dz * posLerp;
+            }
+          } else if (state === "blue_cloud") {
+            const nx = nebPos[o] * cloudScale;
+            const ny = nebPos[o + 1] * (0.92 + (cloudScale - 1) * 0.25);
+            const nz = nebPos[o + 2] * (0.95 + (cloudScale - 1) * 0.25);
+
+            const rx = nx * cosCY - nz * sinCY;
+            const rz = nx * sinCY + nz * cosCY;
+            tx = rx + cloudOffX;
+            ty = ny + Math.sin(nx + elapsed * 1.5) * 0.14 + cloudOffY;
+            tz = rz;
+
+            px += (tx - px) * posLerp;
+            py += (ty - py) * posLerp;
+            pz += (tz - pz) * posLerp;
+
+            tR = nebCol[o];
+            tG = nebCol[o + 1];
+            tB = nebCol[o + 2];
+            tSize = nebSize[i] * 42.0;
+            tAlpha = 0.92;
           } else {
-            // Dynamic fast spiral stream snap on REFORMING (speed=6.5) / smooth FORMED (speed=4.0)
-            let dx = tx - px;
-            let dy = ty - py;
-            let dz = tz - pz;
+            tx = disperseTargets[o];
+            ty = disperseTargets[o + 1];
+            tz = disperseTargets[o + 2];
 
-            if (isReforming) {
-              // Add delicate inward tangential swirl proportional to remaining distance
-              const swirlAmt = Math.min(Math.abs(dx) + Math.abs(dz), 2.2) * 0.32 * posLerp;
-              px += -dz * swirlAmt;
-              pz += dx * swirlAmt;
-              dx = tx - px;
-              dz = tz - pz;
-            }
+            px += (tx - px) * disperseLerp;
+            py += (ty - py) * disperseLerp;
+            pz += (tz - pz) * disperseLerp;
 
-            px += dx * posLerp;
-            py += dy * posLerp;
-            pz += dz * posLerp;
+            tR = nebCol[o] * (1 - ph * 0.4) + GOLD_R * (ph * 0.4);
+            tG = nebCol[o + 1] * (1 - ph * 0.3) + GOLD_G * (ph * 0.3);
+            tB = nebCol[o + 2] * (1 - ph * 0.2) + 1.0 * (ph * 0.2);
+            tSize = nebSize[i] * 32.0;
+
+            const sinceDisperse = (nowMs - dispersedAtRef.current) / 1000;
+            tAlpha = Math.max(0.18, 0.85 - sinceDisperse * 0.26);
           }
-        } else if (state === "blue_cloud") {
-          const nx = nebPos[o] * cloudScale;
-          const ny = nebPos[o + 1] * (0.92 + (cloudScale - 1) * 0.25);
-          const nz = nebPos[o + 2] * (0.95 + (cloudScale - 1) * 0.25);
 
-          const rx = nx * cosCY - nz * sinCY;
-          const rz = nx * sinCY + nz * cosCY;
-          tx = rx + cloudOffX;
-          ty = ny + Math.sin(nx + elapsed * 1.5) * 0.14 + cloudOffY;
-          tz = rz;
-
-          px += (tx - px) * posLerp;
-          py += (ty - py) * posLerp;
-          pz += (tz - pz) * posLerp;
-
-          tR = nebCol[o];
-          tG = nebCol[o + 1];
-          tB = nebCol[o + 2];
-          tSize = nebSize[i] * 42.0;
-          tAlpha = 0.92;
-        } else {
-          tx = disperseTargets[o];
-          ty = disperseTargets[o + 1];
-          tz = disperseTargets[o + 2];
-
-          px += (tx - px) * disperseLerp;
-          py += (ty - py) * disperseLerp;
-          pz += (tz - pz) * disperseLerp;
-
-          tR = nebCol[o] * (1 - ph * 0.4) + GOLD_R * (ph * 0.4);
-          tG = nebCol[o + 1] * (1 - ph * 0.3) + GOLD_G * (ph * 0.3);
-          tB = nebCol[o + 2] * (1 - ph * 0.2) + 1.0 * (ph * 0.2);
-          tSize = nebSize[i] * 32.0;
-
-          const sinceDisperse = (nowMs - dispersedAtRef.current) / 1000;
-          tAlpha = Math.max(0.18, 0.85 - sinceDisperse * 0.26);
-        }
-
-        // Fast hand radial push when hovering near particles
-        if (numHands > 0 && state !== "dispersed") {
-          for (let h = 0; h < numHands; h++) {
-            const hd = activeHands[h];
-            const dx = px - hd.x;
-            const dy = py - hd.y;
-            const dz = pz - hd.z;
-            const distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq < repulseRadiusSq && distSq > 0.001) {
-              const falloff = 1 - distSq / repulseRadiusSq;
-              const push = falloff * (hd.isPinch ? 0.08 : 0.28) * repulseMult;
-              px += dx * push * dt * 8.0;
-              py += dy * push * dt * 8.0;
-              pz += dz * push * dt * 5.0;
+          if (numHands > 0 && state !== "dispersed") {
+            for (let h = 0; h < numHands; h++) {
+              const hd = activeHands[h];
+              const dx = px - hd.x;
+              const dy = py - hd.y;
+              const dz = pz - hd.z;
+              const distSq = dx * dx + dy * dy + dz * dz;
+              if (distSq < repulseRadiusSq && distSq > 0.001) {
+                const falloff = 1 - distSq / repulseRadiusSq;
+                const push = falloff * (hd.isPinch ? 0.08 : 0.28) * repulseMult;
+                px += dx * push * dt * 8.0;
+                py += dy * push * dt * 8.0;
+                pz += dz * push * dt * 5.0;
+              }
             }
           }
+
+          positions[o] = px;
+          positions[o + 1] = py;
+          positions[o + 2] = pz;
+
+          colors[o] += (tR - colors[o]) * colorLerp;
+          colors[o + 1] += (tG - colors[o + 1]) * colorLerp;
+          colors[o + 2] += (tB - colors[o + 2]) * colorLerp;
+
+          sizes[i] += (tSize - sizes[i]) * sizeLerp;
+          alphas[i] += (tAlpha - alphas[i]) * alphaLerp;
         }
 
-        positions[o] = px;
-        positions[o + 1] = py;
-        positions[o + 2] = pz;
-
-        colors[o] += (tR - colors[o]) * colorLerp;
-        colors[o + 1] += (tG - colors[o + 1]) * colorLerp;
-        colors[o + 2] += (tB - colors[o + 2]) * colorLerp;
-
-        sizes[i] += (tSize - sizes[i]) * sizeLerp;
-        alphas[i] += (tAlpha - alphas[i]) * alphaLerp;
+        // Mark dynamic GPU attributes dirty ONLY while particle cloud is visible
+        (geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+        (geometry.getAttribute("aColor") as THREE.BufferAttribute).needsUpdate = true;
+        (geometry.getAttribute("aSize") as THREE.BufferAttribute).needsUpdate = true;
+        (geometry.getAttribute("aAlpha") as THREE.BufferAttribute).needsUpdate = true;
       }
-
-      // Mark dynamic GPU attributes dirty
-      (geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
-      (geometry.getAttribute("aColor") as THREE.BufferAttribute).needsUpdate = true;
-      (geometry.getAttribute("aSize") as THREE.BufferAttribute).needsUpdate = true;
-      (geometry.getAttribute("aAlpha") as THREE.BufferAttribute).needsUpdate = true;
 
       renderer.render(scene, camera);
     };
@@ -1769,6 +1957,7 @@ export default function PointCloudCanvas() {
         handTracker.dispose();
         handTracker = null;
       }
+      disposeAllSolidGroups();
       geometry.dispose();
       material.dispose();
       ambientGeom.dispose();

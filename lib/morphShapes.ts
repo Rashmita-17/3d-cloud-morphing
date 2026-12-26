@@ -78,6 +78,11 @@ export const SHAPE_META_MAP: Record<ShapeId, ShapeMetadata> = {
   tree: SHAPE_LIST[3],
 };
 
+export interface SolidMaterialRef {
+  material: THREE.Material & { opacity: number; transparent: boolean; depthWrite: boolean };
+  baseOpacity: number;
+}
+
 export interface NormalizedShapeData {
   id: ShapeId;
   positions: Float32Array;
@@ -89,6 +94,12 @@ export interface NormalizedShapeData {
   scatterDirs: Float32Array;
   kinds: Uint8Array;
   source: "procedural" | "custom";
+  /** Solid normalized THREE.Group matching particle positions, scale & orientation 1:1 */
+  solidGroup?: THREE.Group;
+  /** Flat list of cloned mesh materials for zero-traversal opacity cross-fading */
+  solidMaterials?: SolidMaterialRef[];
+  /** Optional canvas texture created for legacy spec-gloss GLB models (e.g., Tulip.glb) */
+  extraTextures?: THREE.Texture[];
 }
 
 function createRng(seed: number): () => number {
@@ -718,6 +729,104 @@ function sampleObjectToCloud(
     applyRichFallbackGradient(shapeId, positions, colors);
   }
 
+  // --- Build exact 1:1 aligned solid THREE.Group for crisp FORMED rendering ---
+  const extraTextures: THREE.Texture[] = [];
+  let specGlossCanvasTex: THREE.CanvasTexture | null = null;
+  if (specGlossFallbackTex) {
+    const texCanvas = document.createElement("canvas");
+    texCanvas.width = specGlossFallbackTex.width;
+    texCanvas.height = specGlossFallbackTex.height;
+    const tCtx = texCanvas.getContext("2d");
+    if (tCtx) {
+      const idata = new ImageData(
+        new Uint8ClampedArray(specGlossFallbackTex.data),
+        specGlossFallbackTex.width,
+        specGlossFallbackTex.height
+      );
+      tCtx.putImageData(idata, 0, 0);
+      specGlossCanvasTex = new THREE.CanvasTexture(texCanvas);
+      specGlossCanvasTex.colorSpace = THREE.SRGBColorSpace;
+      specGlossCanvasTex.flipY = specGlossFallbackTex.flipY;
+      specGlossCanvasTex.wrapS = THREE.RepeatWrapping;
+      specGlossCanvasTex.wrapT = THREE.RepeatWrapping;
+      specGlossCanvasTex.needsUpdate = true;
+      extraTextures.push(specGlossCanvasTex);
+    }
+  }
+
+  // Safely clone & enable transparency on every sub-mesh material for smooth cross-fading
+  const solidMaterials: SolidMaterialRef[] = [];
+  const clonedMatMap = new Map<THREE.Material, THREE.Material>();
+
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh && obj.material) {
+      const applyMatPrep = (orig: THREE.Material): THREE.Material => {
+        const cached = clonedMatMap.get(orig);
+        if (cached) return cached;
+
+        const cloned = orig.clone() as THREE.Material & {
+          opacity: number;
+          transparent: boolean;
+          depthWrite: boolean;
+          side: THREE.Side;
+          map?: THREE.Texture | null;
+          color?: THREE.Color;
+        };
+        cloned.transparent = true;
+        cloned.depthWrite = true;
+        cloned.side = THREE.DoubleSide;
+
+        // Attach extracted legacy spec-gloss texture directly onto Tulip.glb solid mesh!
+        if (!cloned.map && specGlossCanvasTex) {
+          cloned.map = specGlossCanvasTex;
+          if (cloned.color) cloned.color.setRGB(1, 1, 1);
+          cloned.needsUpdate = true;
+        }
+
+        const baseOpacity = typeof orig.opacity === "number" ? Math.max(0.05, orig.opacity) : 1.0;
+        cloned.opacity = baseOpacity;
+        solidMaterials.push({ material: cloned, baseOpacity });
+        clonedMatMap.set(orig, cloned);
+        return cloned;
+      };
+
+      if (Array.isArray(obj.material)) {
+        obj.material = obj.material.map(applyMatPrep);
+      } else {
+        obj.material = applyMatPrep(obj.material);
+      }
+    }
+  });
+
+  // Match exact Box3 centering, uniform scaling into [-0.85, 0.85], and upright orientation
+  const cx = (worldBox.min.x + worldBox.max.x) * 0.5;
+  const cy = (worldBox.min.y + worldBox.max.y) * 0.5;
+  const cz = (worldBox.min.z + worldBox.max.z) * 0.5;
+  const maxSpan = Math.max(
+    worldBox.max.x - worldBox.min.x,
+    worldBox.max.y - worldBox.min.y,
+    worldBox.max.z - worldBox.min.z,
+    0.0001
+  );
+  const fitScale = (0.85 * 2) / maxSpan;
+
+  const offsetGroup = new THREE.Group();
+  offsetGroup.position.set(-cx, -cy, -cz);
+  offsetGroup.add(root);
+
+  const scaleGroup = new THREE.Group();
+  scaleGroup.scale.setScalar(fitScale);
+  scaleGroup.add(offsetGroup);
+
+  const solidGroup = new THREE.Group();
+  solidGroup.add(scaleGroup);
+  if (shapeId === "dragon") {
+    solidGroup.rotation.x = Math.PI; // exact match: y=-y, z=-z
+  } else if (shapeId === "butterfly") {
+    solidGroup.rotation.x = Math.PI / 2; // exact match: y'=-z, z'=y
+  }
+  solidGroup.visible = false;
+
   return {
     id: shapeId,
     positions,
@@ -729,6 +838,9 @@ function sampleObjectToCloud(
     scatterDirs,
     kinds,
     source: "custom",
+    solidGroup,
+    solidMaterials,
+    extraTextures,
   };
 }
 
