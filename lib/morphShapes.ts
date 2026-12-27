@@ -531,10 +531,36 @@ function sampleObjectToCloud(
   const texCache = new Map<string, ExtractedTextureData | null>();
   const worldBox = new THREE.Box3();
   const tempBox = new THREE.Box3();
+  const tempBakeGeoms: THREE.BufferGeometry[] = [];
+  const tempBakeVec = new THREE.Vector3();
 
   root.traverse((obj) => {
     if (obj instanceof THREE.Mesh && obj.geometry?.attributes?.position) {
-      const area = computeWorldMeshArea(obj);
+      let sampleMesh: THREE.Mesh = obj;
+
+      // For stylized_dragon.glb (SkinnedMesh), bake the posed skeleton vertices into a
+      // temporary sampling mesh & compute the true posed world Box3 so both the solid
+      // dragon and its shatter particles sit upright and dead-center inside the cube.
+      if (shapeId === "dragon" && obj instanceof THREE.SkinnedMesh && obj.skeleton) {
+        obj.skeleton.update();
+        const bakedGeom = obj.geometry.clone();
+        const posAttr = bakedGeom.getAttribute("position") as THREE.BufferAttribute;
+        for (let vi = 0; vi < posAttr.count; vi++) {
+          tempBakeVec.fromBufferAttribute(posAttr, vi);
+          obj.applyBoneTransform(vi, tempBakeVec);
+          posAttr.setXYZ(vi, tempBakeVec.x, tempBakeVec.y, tempBakeVec.z);
+        }
+        posAttr.needsUpdate = true;
+        bakedGeom.computeVertexNormals();
+        bakedGeom.computeBoundingBox();
+
+        const bakedMesh = new THREE.Mesh(bakedGeom, obj.material);
+        bakedMesh.matrixWorld.copy(obj.matrixWorld);
+        sampleMesh = bakedMesh;
+        tempBakeGeoms.push(bakedGeom);
+      }
+
+      const area = computeWorldMeshArea(sampleMesh);
       if (area <= 0) return;
 
       const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
@@ -552,21 +578,21 @@ function sampleObjectToCloud(
         texData = specGlossFallbackTex;
       }
 
-      const hasUv = Boolean(obj.geometry.attributes.uv);
-      const hasVertexColor = Boolean(obj.geometry.attributes.color);
+      const hasUv = Boolean(sampleMesh.geometry.attributes.uv);
+      const hasVertexColor = Boolean(sampleMesh.geometry.attributes.color);
 
-      if (!obj.geometry.attributes.normal) {
-        obj.geometry.computeVertexNormals();
+      if (!sampleMesh.geometry.attributes.normal) {
+        sampleMesh.geometry.computeVertexNormals();
       }
-      if (!obj.geometry.boundingBox) {
-        obj.geometry.computeBoundingBox();
+      if (!sampleMesh.geometry.boundingBox) {
+        sampleMesh.geometry.computeBoundingBox();
       }
-      if (obj.geometry.boundingBox) {
-        tempBox.copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
+      if (sampleMesh.geometry.boundingBox) {
+        tempBox.copy(sampleMesh.geometry.boundingBox).applyMatrix4(sampleMesh.matrixWorld);
         worldBox.union(tempBox);
       }
 
-      meshEntries.push({ mesh: obj, area, material: mat, texData, hasUv, hasVertexColor });
+      meshEntries.push({ mesh: sampleMesh, area, material: mat, texData, hasUv, hasVertexColor });
     }
   });
 
@@ -684,26 +710,21 @@ function sampleObjectToCloud(
     }
   }
 
+  // Dispose temporary dragon skin-bake clones cleanly
+  for (let i = 0; i < tempBakeGeoms.length; i++) {
+    tempBakeGeoms[i].dispose();
+  }
+
   if (ptr === 0) return null;
 
   // Normalize strictly into [-0.85, 0.85] centered inside the right-hand wireframe cube
   normalizeToBounds(positions, normals, scatterDirs, rng, 0.85, worldBox);
 
   // Hardcode clean upright front-facing orientations for known .glb models:
-  // - stylized_dragon.glb: rotate X by Math.PI (y=-y, z=-z)
+  // - stylized_dragon.glb: upright in posed skeleton space (no flip needed; eyes +Y=1.33, feet +Y=0.25)
   // - morpho.glb loads pitched flat/sideways -> rotate X by Math.PI/2 so open wings face camera
   // - Tulip.glb & pine_bonsai_tree.glb remain untouched (already upright)
-  if (shapeId === "dragon") {
-    for (let i = 0; i < ptr; i++) {
-      const o = i * 3;
-      positions[o + 1] = -positions[o + 1];
-      positions[o + 2] = -positions[o + 2];
-      normals[o + 1] = -normals[o + 1];
-      normals[o + 2] = -normals[o + 2];
-      scatterDirs[o + 1] = -scatterDirs[o + 1];
-      scatterDirs[o + 2] = -scatterDirs[o + 2];
-    }
-  } else if (shapeId === "butterfly") {
+  if (shapeId === "butterfly") {
     for (let i = 0; i < ptr; i++) {
       const o = i * 3;
       const py = positions[o + 1];
@@ -820,9 +841,7 @@ function sampleObjectToCloud(
 
   const solidGroup = new THREE.Group();
   solidGroup.add(scaleGroup);
-  if (shapeId === "dragon") {
-    solidGroup.rotation.x = Math.PI; // exact match: y=-y, z=-z
-  } else if (shapeId === "butterfly") {
+  if (shapeId === "butterfly") {
     solidGroup.rotation.x = Math.PI / 2; // exact match: y'=-z, z'=y
   }
   solidGroup.visible = false;
